@@ -91,7 +91,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onUnmounted, nextTick, watch } from 'vue'
+import { ref, onMounted, onUnmounted, nextTick, watch, reactive, shallowRef } from 'vue'
 import { io } from 'socket.io-client'
 
 const socket = ref(null)
@@ -110,9 +110,9 @@ const cameraStream = ref(null)
 const screenStream = ref(null)
 
 const remoteParticipants = ref([])
-const remoteVideoRefs = ref({})
-const peerConnections = ref({})
-const remoteStreams = ref({})
+const peerConnections = reactive({})
+const remoteStreams = reactive({})
+const remoteVideoRefs = reactive({})
 
 const ICE_CONFIG = {
   iceServers: [
@@ -124,160 +124,297 @@ const ICE_CONFIG = {
 
 const SIGNALING_SERVER = 'http://localhost:3001'
 
-const bindStreamToVideo = (userId, stream) => {
-  if (remoteVideoRefs.value[userId] && stream) {
-    console.log(`绑定媒体流到视频元素: ${userId}`)
-    remoteVideoRefs.value[userId].srcObject = stream
-    remoteVideoRefs.value[userId].play().catch(err => {
-      console.warn(`自动播放失败 ${userId}:`, err)
-    })
+const safePlayVideo = (videoElement, stream) => {
+  if (!videoElement || !stream) {
+    console.warn('安全播放检查失败: videoElement 或 stream 为空')
+    return false
+  }
+  
+  try {
+    videoElement.srcObject = stream
+    
+    const playPromise = videoElement.play()
+    
+    if (playPromise !== undefined) {
+      playPromise.catch(err => {
+        console.warn('自动播放被阻止，等待用户交互:', err.name)
+        if (err.name === 'NotAllowedError') {
+          document.addEventListener('click', function resumePlay() {
+            if (videoElement && videoElement.paused) {
+              videoElement.play().catch(e => console.warn('恢复播放失败:', e))
+            }
+            document.removeEventListener('click', resumePlay)
+          }, { once: true })
+        }
+      })
+    }
+    
+    return true
+  } catch (err) {
+    console.error('绑定媒体流到视频元素失败:', err)
+    return false
+  }
+}
+
+const bindRemoteStream = (userId) => {
+  if (!userId) {
+    console.warn('bindRemoteStream: userId 为空')
+    return
+  }
+  
+  const stream = remoteStreams[userId]
+  const videoEl = remoteVideoRefs[userId]
+  
+  if (stream && videoEl) {
+    console.log(`绑定远程流到视频元素: ${userId}`)
+    safePlayVideo(videoEl, stream)
+    return true
+  } else {
+    if (!stream) console.log(`远程流不存在: ${userId}`)
+    if (!videoEl) console.log(`视频元素不存在: ${userId}`)
+    return false
   }
 }
 
 const setRemoteVideoRef = (el, userId) => {
+  if (!userId) return
+  
   if (el) {
-    console.log(`设置视频元素引用: ${userId}`)
-    remoteVideoRefs.value[userId] = el
-    
-    if (remoteStreams.value[userId]) {
-      bindStreamToVideo(userId, remoteStreams.value[userId])
-    }
+    console.log(`设置远程视频元素引用: ${userId}`)
+    remoteVideoRefs[userId] = el
+    bindRemoteStream(userId)
   } else {
-    delete remoteVideoRefs.value[userId]
+    console.log(`移除远程视频元素引用: ${userId}`)
+    if (remoteVideoRefs[userId]) {
+      try {
+        remoteVideoRefs[userId].srcObject = null
+      } catch (e) {
+        console.warn('清理视频元素 srcObject 失败:', e)
+      }
+      delete remoteVideoRefs[userId]
+    }
   }
 }
 
+const storeRemoteStream = (userId, stream) => {
+  if (!userId || !stream) {
+    console.warn('storeRemoteStream: 参数无效')
+    return
+  }
+  
+  console.log(`存储远程流: ${userId}, 流ID: ${stream.id}`)
+  remoteStreams[userId] = stream
+  bindRemoteStream(userId)
+}
+
 const notifyReadyForCandidates = (targetId) => {
-  if (socket.value && socket.value.connected) {
+  if (socket.value && socket.value.connected && targetId) {
     console.log(`通知信令服务器已准备好接收来自 ${targetId} 的 ICE 候选者`)
-    socket.value.emit('readyForCandidates', { targetId })
+    try {
+      socket.value.emit('readyForCandidates', { targetId })
+    } catch (err) {
+      console.error('发送 readyForCandidates 失败:', err)
+    }
   }
 }
 
 const initializeSocket = () => {
-  socket.value = io(SIGNALING_SERVER)
+  console.log('初始化 Socket.IO 连接...')
   
-  socket.value.on('connect', () => {
-    console.log('连接到信令服务器:', socket.value.id)
-  })
+  try {
+    socket.value = io(SIGNALING_SERVER, {
+      reconnection: true,
+      reconnectionAttempts: 5,
+      reconnectionDelay: 1000
+    })
+    
+    socket.value.on('connect', () => {
+      console.log('成功连接到信令服务器:', socket.value.id)
+      errorMessage.value = ''
+    })
 
-  socket.value.on('userJoined', (data) => {
-    console.log('用户加入:', data)
-    handleUserJoined(data)
-  })
+    socket.value.on('connect_error', (err) => {
+      console.error('连接信令服务器失败:', err)
+      errorMessage.value = '无法连接到信令服务器，请检查网络'
+    })
 
-  socket.value.on('userLeft', (data) => {
-    console.log('用户离开:', data)
-    handleUserLeft(data)
-  })
+    socket.value.on('disconnect', (reason) => {
+      console.log('与信令服务器断开连接:', reason)
+    })
 
-  socket.value.on('offer', async (data) => {
-    console.log('收到 SDP 提议:', data.fromId)
-    await handleOffer(data)
-  })
+    socket.value.on('userJoined', (data) => {
+      console.log('收到 userJoined 事件:', data)
+      if (data && data.userId) {
+        handleUserJoined(data)
+      }
+    })
 
-  socket.value.on('answer', async (data) => {
-    console.log('收到 SDP 应答:', data.fromId)
-    await handleAnswer(data)
-  })
+    socket.value.on('userLeft', (data) => {
+      console.log('收到 userLeft 事件:', data)
+      if (data && data.userId) {
+        handleUserLeft(data)
+      }
+    })
 
-  socket.value.on('candidate', async (data) => {
-    console.log('收到 ICE 候选者:', data.fromId)
-    await handleCandidate(data)
-  })
+    socket.value.on('offer', async (data) => {
+      console.log('收到 Offer 事件:', data?.fromId)
+      if (data && data.fromId && data.offer) {
+        await handleOffer(data)
+      }
+    })
 
-  socket.value.on('disconnect', () => {
-    console.log('与信令服务器断开连接')
-  })
+    socket.value.on('answer', async (data) => {
+      console.log('收到 Answer 事件:', data?.fromId)
+      if (data && data.fromId && data.answer) {
+        await handleAnswer(data)
+      }
+    })
+
+    socket.value.on('candidate', async (data) => {
+      console.log('收到 Candidate 事件:', data?.fromId)
+      if (data && data.fromId && data.candidate) {
+        await handleCandidate(data)
+      }
+    })
+    
+  } catch (err) {
+    console.error('初始化 Socket.IO 失败:', err)
+    errorMessage.value = '初始化网络连接失败'
+  }
 }
 
 const getLocalStream = async () => {
+  console.log('请求本地媒体流...')
+  
   try {
     cameraStream.value = await navigator.mediaDevices.getUserMedia({
       video: {
         width: { ideal: 1280 },
-        height: { ideal: 720 }
+        height: { ideal: 720 },
+        facingMode: 'user'
       },
       audio: {
         echoCancellation: true,
-        noiseSuppression: true
+        noiseSuppression: true,
+        autoGainControl: true
       }
     })
+    
     localStream.value = cameraStream.value
     
-    await nextTick()
-    if (localVideoRef.value) {
-      localVideoRef.value.srcObject = localStream.value
-    }
+    console.log('本地媒体流获取成功')
+    return true
     
-    console.log('获取本地媒体流成功')
   } catch (error) {
     console.error('获取本地媒体流失败:', error)
-    errorMessage.value = '无法访问摄像头和麦克风: ' + error.message
+    
+    let errorMsg = '无法访问摄像头和麦克风'
+    if (error.name === 'NotAllowedError') {
+      errorMsg = '请允许访问摄像头和麦克风权限'
+    } else if (error.name === 'NotFoundError') {
+      errorMsg = '未找到摄像头或麦克风设备'
+    } else if (error.name === 'NotReadableError') {
+      errorMsg = '摄像头或麦克风被其他应用占用'
+    }
+    
+    errorMessage.value = errorMsg
+    return false
+  }
+}
+
+const bindLocalStream = async () => {
+  await nextTick()
+  
+  if (localStream.value && localVideoRef.value) {
+    console.log('绑定本地流到视频元素')
+    safePlayVideo(localVideoRef.value, localStream.value)
   }
 }
 
 const createRoom = async () => {
+  console.log('创建房间...')
+  
   if (!socket.value || !socket.value.connected) {
-    errorMessage.value = '未连接到信令服务器'
+    errorMessage.value = '未连接到信令服务器，请稍后重试'
     return
   }
 
-  await getLocalStream()
+  const streamSuccess = await getLocalStream()
+  if (!streamSuccess) {
+    return
+  }
 
   socket.value.emit('createRoom', {}, (response) => {
-    if (response.success) {
+    if (response && response.success) {
       currentRoomId.value = response.roomId
       localUserId.value = response.userId
       inRoom.value = true
       errorMessage.value = ''
-      console.log('房间创建成功:', response.roomId)
+      console.log('房间创建成功，房间号:', response.roomId)
     } else {
-      errorMessage.value = response.error || '创建房间失败'
+      errorMessage.value = response?.error || '创建房间失败'
     }
   })
 }
 
 const joinRoom = async () => {
+  console.log('加入房间...')
+  
   if (!socket.value || !socket.value.connected) {
-    errorMessage.value = '未连接到信令服务器'
+    errorMessage.value = '未连接到信令服务器，请稍后重试'
     return
   }
 
-  if (!joinRoomId.value.trim()) {
+  if (!joinRoomId.value || !joinRoomId.value.trim()) {
     errorMessage.value = '请输入房间号'
     return
   }
 
-  await getLocalStream()
+  const streamSuccess = await getLocalStream()
+  if (!streamSuccess) {
+    return
+  }
 
-  socket.value.emit('joinRoom', { roomId: joinRoomId.value.trim() }, async (response) => {
-    if (response.success) {
-      currentRoomId.value = joinRoomId.value.trim()
+  const roomId = joinRoomId.value.trim()
+  
+  socket.value.emit('joinRoom', { roomId }, async (response) => {
+    if (response && response.success) {
+      currentRoomId.value = roomId
       localUserId.value = response.userId
       inRoom.value = true
       errorMessage.value = ''
-      console.log('加入房间成功:', currentRoomId.value)
+      console.log('加入房间成功，房间号:', roomId)
       
-      await handleExistingParticipants(response.participants)
+      if (response.participants && Array.isArray(response.participants)) {
+        console.log('现有参与者:', response.participants)
+      }
     } else {
-      errorMessage.value = response.error || '加入房间失败'
+      errorMessage.value = response?.error || '加入房间失败'
     }
   })
 }
 
 const handleExistingParticipants = async (participants) => {
+  if (!participants || !Array.isArray(participants)) {
+    console.warn('handleExistingParticipants: participants 无效')
+    return
+  }
+  
   console.log('处理现有参与者:', participants)
   
   const otherParticipants = participants.filter(id => id !== localUserId.value)
   
-  if (otherParticipants.length > 0) {
-    updateRemoteParticipants(participants)
-    
-    await nextTick()
-    
-    for (const userId of otherParticipants) {
+  if (otherParticipants.length === 0) {
+    console.log('没有其他参与者')
+    return
+  }
+  
+  for (const userId of otherParticipants) {
+    try {
+      console.log(`为现有参与者 ${userId} 创建 PeerConnection`)
       await createPeerConnection(userId, true)
+    } catch (err) {
+      console.error(`为参与者 ${userId} 创建 PeerConnection 失败:`, err)
     }
   }
 }
@@ -285,40 +422,73 @@ const handleExistingParticipants = async (participants) => {
 const handleUserJoined = async (data) => {
   const { userId, participants } = data
   
-  console.log(`用户 ${userId} 加入，当前参与者:`, participants)
+  if (!userId) {
+    console.warn('handleUserJoined: userId 为空')
+    return
+  }
   
-  updateRemoteParticipants(participants)
+  console.log(`用户 ${userId} 加入房间`)
+  
+  if (participants && Array.isArray(participants)) {
+    updateRemoteParticipants(participants)
+  }
   
   if (userId !== localUserId.value) {
-    await nextTick()
-    await createPeerConnection(userId, false)
+    try {
+      console.log(`为新用户 ${userId} 创建 PeerConnection (作为接收者)`)
+      await createPeerConnection(userId, false)
+    } catch (err) {
+      console.error(`为新用户 ${userId} 创建 PeerConnection 失败:`, err)
+    }
   }
 }
 
 const handleUserLeft = (data) => {
   const { userId, participants } = data
   
-  console.log(`用户 ${userId} 离开，当前参与者:`, participants)
-  
-  if (peerConnections.value[userId]) {
-    peerConnections.value[userId].close()
-    delete peerConnections.value[userId]
+  if (!userId) {
+    console.warn('handleUserLeft: userId 为空')
+    return
   }
   
-  if (remoteStreams.value[userId]) {
-    delete remoteStreams.value[userId]
+  console.log(`用户 ${userId} 离开房间`)
+  
+  if (peerConnections[userId]) {
+    try {
+      peerConnections[userId].close()
+      console.log(`已关闭与 ${userId} 的 PeerConnection`)
+    } catch (e) {
+      console.warn(`关闭 PeerConnection 失败:`, e)
+    }
+    delete peerConnections[userId]
   }
   
-  if (remoteVideoRefs.value[userId]) {
-    delete remoteVideoRefs.value[userId]
+  if (remoteStreams[userId]) {
+    delete remoteStreams[userId]
   }
   
-  updateRemoteParticipants(participants)
+  if (remoteVideoRefs[userId]) {
+    try {
+      remoteVideoRefs[userId].srcObject = null
+    } catch (e) {
+      console.warn('清理视频元素失败:', e)
+    }
+    delete remoteVideoRefs[userId]
+  }
+  
+  if (participants && Array.isArray(participants)) {
+    updateRemoteParticipants(participants)
+  }
 }
 
 const updateRemoteParticipants = (participants) => {
+  if (!participants || !Array.isArray(participants)) {
+    console.warn('updateRemoteParticipants: participants 无效')
+    return
+  }
+  
   const filtered = participants
-    .filter(id => id !== localUserId.value)
+    .filter(id => id && id !== localUserId.value)
     .map(id => ({ userId: id }))
   
   console.log('更新远程参与者列表:', filtered.map(p => p.userId))
@@ -326,104 +496,144 @@ const updateRemoteParticipants = (participants) => {
 }
 
 const createPeerConnection = async (targetUserId, isInitiator) => {
-  if (peerConnections.value[targetUserId]) {
+  if (!targetUserId) {
+    throw new Error('targetUserId 不能为空')
+  }
+  
+  if (peerConnections[targetUserId]) {
     console.log(`PeerConnection 已存在: ${targetUserId}`)
-    return peerConnections.value[targetUserId]
+    return peerConnections[targetUserId]
   }
 
   console.log(`创建 PeerConnection: ${targetUserId}, isInitiator: ${isInitiator}`)
 
-  const pc = new RTCPeerConnection(ICE_CONFIG)
-  peerConnections.value[targetUserId] = pc
+  try {
+    const pc = new RTCPeerConnection(ICE_CONFIG)
+    peerConnections[targetUserId] = pc
 
-  if (localStream.value) {
-    localStream.value.getTracks().forEach(track => {
-      console.log(`添加本地轨道到 PeerConnection: ${track.kind}`)
-      pc.addTrack(track, localStream.value)
-    })
-  }
-
-  pc.onicecandidate = (event) => {
-    if (event.candidate) {
-      console.log(`生成 ICE 候选者 -> ${targetUserId}`)
-      socket.value.emit('candidate', {
-        targetId: targetUserId,
-        candidate: event.candidate
+    if (localStream.value) {
+      const tracks = localStream.value.getTracks()
+      console.log(`添加 ${tracks.length} 个本地轨道到 PeerConnection`)
+      
+      tracks.forEach(track => {
+        try {
+          console.log(`添加轨道: ${track.kind}`)
+          pc.addTrack(track, localStream.value)
+        } catch (err) {
+          console.error(`添加轨道失败:`, err)
+        }
       })
-    } else {
-      console.log(`ICE 候选者收集完成 -> ${targetUserId}`)
     }
-  }
 
-  pc.oniceconnectionstatechange = () => {
-    console.log(`ICE 连接状态 (${targetUserId}):`, pc.iceConnectionState)
-    
-    if (pc.iceConnectionState === 'failed') {
-      console.log(`ICE 连接失败，尝试重启 ICE: ${targetUserId}`)
-      pc.restartIce()
-    }
-  }
-
-  pc.onicegatheringstatechange = () => {
-    console.log(`ICE 收集状态 (${targetUserId}):`, pc.iceGatheringState)
-  }
-
-  pc.onconnectionstatechange = () => {
-    console.log(`连接状态 (${targetUserId}):`, pc.connectionState)
-  }
-
-  pc.ontrack = (event) => {
-    console.log(`收到远程轨道 (${targetUserId}):`, event.track.kind)
-    console.log(`流数量: ${event.streams.length}`)
-    
-    if (event.streams.length > 0) {
-      const stream = event.streams[0]
-      remoteStreams.value[targetUserId] = stream
-      
-      console.log(`存储远程流: ${targetUserId}, 流ID: ${stream.id}`)
-      
-      bindStreamToVideo(targetUserId, stream)
-    }
-  }
-
-  if (isInitiator) {
-    try {
-      console.log(`创建 Offer -> ${targetUserId}`)
-      
-      const offerOptions = {
-        offerToReceiveAudio: true,
-        offerToReceiveVideo: true
+    pc.onicecandidate = (event) => {
+      if (event.candidate) {
+        console.log(`生成 ICE 候选者 -> ${targetUserId}`)
+        try {
+          socket.value.emit('candidate', {
+            targetId: targetUserId,
+            candidate: event.candidate
+          })
+        } catch (err) {
+          console.error('发送 ICE 候选者失败:', err)
+        }
+      } else {
+        console.log(`ICE 候选者收集完成 -> ${targetUserId}`)
       }
-      
-      const offer = await pc.createOffer(offerOptions)
-      await pc.setLocalDescription(offer)
-      
-      console.log(`设置本地描述成功 -> ${targetUserId}`)
-      
-      socket.value.emit('offer', {
-        targetId: targetUserId,
-        offer: pc.localDescription
-      })
-      
-      console.log(`发送 Offer -> ${targetUserId}`)
-    } catch (error) {
-      console.error(`创建 Offer 失败:`, error)
-      errorMessage.value = '创建连接失败: ' + error.message
     }
-  }
 
-  return pc
+    pc.oniceconnectionstatechange = () => {
+      const state = pc.iceConnectionState
+      console.log(`ICE 连接状态 (${targetUserId}):`, state)
+      
+      if (state === 'failed') {
+        console.log(`ICE 连接失败，尝试重启 ICE: ${targetUserId}`)
+        try {
+          pc.restartIce()
+        } catch (err) {
+          console.error('重启 ICE 失败:', err)
+        }
+      } else if (state === 'connected' || state === 'completed') {
+        console.log(`ICE 连接成功建立: ${targetUserId}`)
+      }
+    }
+
+    pc.onicegatheringstatechange = () => {
+      console.log(`ICE 收集状态 (${targetUserId}):`, pc.iceGatheringState)
+    }
+
+    pc.onconnectionstatechange = () => {
+      console.log(`连接状态 (${targetUserId}):`, pc.connectionState)
+    }
+
+    pc.onsignalingstatechange = () => {
+      console.log(`信令状态 (${targetUserId}):`, pc.signalingState)
+    }
+
+    pc.ontrack = (event) => {
+      console.log(`收到远程轨道 (${targetUserId}):`, event.track.kind)
+      console.log(`流数量: ${event.streams.length}`)
+      
+      if (event.streams.length > 0) {
+        const stream = event.streams[0]
+        storeRemoteStream(targetUserId, stream)
+      }
+    }
+
+    if (isInitiator) {
+      console.log(`作为发起者创建 Offer -> ${targetUserId}`)
+      
+      try {
+        const offerOptions = {
+          offerToReceiveAudio: true,
+          offerToReceiveVideo: true
+        }
+        
+        const offer = await pc.createOffer(offerOptions)
+        await pc.setLocalDescription(offer)
+        
+        console.log(`设置本地描述成功 -> ${targetUserId}`)
+        
+        socket.value.emit('offer', {
+          targetId: targetUserId,
+          offer: pc.localDescription
+        })
+        
+        console.log(`发送 Offer -> ${targetUserId}`)
+      } catch (error) {
+        console.error(`创建 Offer 失败:`, error)
+        errorMessage.value = '创建连接失败: ' + error.message
+        throw error
+      }
+    }
+
+    return pc
+    
+  } catch (error) {
+    console.error(`创建 PeerConnection 失败:`, error)
+    throw error
+  }
 }
 
 const handleOffer = async (data) => {
   const { fromId, offer } = data
   
+  if (!fromId || !offer) {
+    console.warn('handleOffer: 参数无效')
+    return
+  }
+  
   console.log(`处理来自 ${fromId} 的 Offer`)
   
-  let pc = peerConnections.value[fromId]
+  let pc = peerConnections[fromId]
+  
   if (!pc) {
-    console.log(`为 ${fromId} 创建新的 PeerConnection`)
-    pc = await createPeerConnection(fromId, false)
+    try {
+      console.log(`为 ${fromId} 创建新的 PeerConnection`)
+      pc = await createPeerConnection(fromId, false)
+    } catch (err) {
+      console.error('创建 PeerConnection 失败:', err)
+      return
+    }
   }
 
   try {
@@ -445,6 +655,7 @@ const handleOffer = async (data) => {
     })
     
     console.log(`发送 Answer -> ${fromId}`)
+    
   } catch (error) {
     console.error(`处理 Offer 失败:`, error)
     errorMessage.value = '处理连接请求失败: ' + error.message
@@ -454,15 +665,22 @@ const handleOffer = async (data) => {
 const handleAnswer = async (data) => {
   const { fromId, answer } = data
   
+  if (!fromId || !answer) {
+    console.warn('handleAnswer: 参数无效')
+    return
+  }
+  
   console.log(`处理来自 ${fromId} 的 Answer`)
   
-  const pc = peerConnections.value[fromId]
+  const pc = peerConnections[fromId]
+  
   if (pc) {
     try {
       await pc.setRemoteDescription(new RTCSessionDescription(answer))
       console.log(`设置远程描述 (Answer) 成功 -> ${fromId}`)
       
       notifyReadyForCandidates(fromId)
+      
     } catch (error) {
       console.error(`设置远程描述失败:`, error)
       errorMessage.value = '建立连接失败: ' + error.message
@@ -475,10 +693,16 @@ const handleAnswer = async (data) => {
 const handleCandidate = async (data) => {
   const { fromId, candidate } = data
   
+  if (!fromId || !candidate) {
+    console.warn('handleCandidate: 参数无效')
+    return
+  }
+  
   console.log(`处理来自 ${fromId} 的 ICE 候选者`)
   
-  const pc = peerConnections.value[fromId]
-  if (pc && candidate) {
+  const pc = peerConnections[fromId]
+  
+  if (pc) {
     try {
       if (pc.remoteDescription) {
         await pc.addIceCandidate(new RTCIceCandidate(candidate))
@@ -489,7 +713,7 @@ const handleCandidate = async (data) => {
     } catch (error) {
       console.error(`添加 ICE 候选者失败:`, error)
     }
-  } else if (!pc) {
+  } else {
     console.warn(`收到 ICE 候选者但没有对应的 PeerConnection: ${fromId}`)
   }
 }
@@ -499,6 +723,7 @@ const toggleVideo = () => {
     const videoTracks = localStream.value.getVideoTracks()
     videoTracks.forEach(track => {
       track.enabled = !track.enabled
+      console.log(`视频轨道 ${track.enabled ? '启用' : '禁用'}`)
     })
     videoEnabled.value = !videoEnabled.value
     console.log(`视频 ${videoEnabled.value ? '开启' : '关闭'}`)
@@ -510,6 +735,7 @@ const toggleAudio = () => {
     const audioTracks = localStream.value.getAudioTracks()
     audioTracks.forEach(track => {
       track.enabled = !track.enabled
+      console.log(`音频轨道 ${track.enabled ? '启用' : '禁用'}`)
     })
     audioEnabled.value = !audioEnabled.value
     console.log(`音频 ${audioEnabled.value ? '开启' : '关闭'}`)
@@ -525,6 +751,8 @@ const toggleScreenShare = async () => {
 }
 
 const startScreenShare = async () => {
+  console.log('开始屏幕共享...')
+  
   try {
     screenStream.value = await navigator.mediaDevices.getDisplayMedia({
       video: {
@@ -536,24 +764,27 @@ const startScreenShare = async () => {
     const screenVideoTrack = screenStream.value.getVideoTracks()[0]
     
     if (screenVideoTrack) {
+      console.log('获取屏幕共享流成功')
+      
       const sender = findVideoSender()
       if (sender) {
         await sender.replaceTrack(screenVideoTrack)
         console.log('替换视频轨道为屏幕共享')
       }
+      
+      if (localVideoRef.value) {
+        localVideoRef.value.srcObject = screenStream.value
+      }
+      
+      screenVideoTrack.onended = () => {
+        console.log('屏幕共享被用户终止')
+        stopScreenShare()
+      }
+      
+      isScreenSharing.value = true
+      console.log('屏幕共享已开始')
     }
     
-    if (localVideoRef.value) {
-      localVideoRef.value.srcObject = screenStream.value
-    }
-    
-    screenVideoTrack.onended = () => {
-      console.log('屏幕共享被用户终止')
-      stopScreenShare()
-    }
-    
-    isScreenSharing.value = true
-    console.log('开始屏幕共享')
   } catch (error) {
     console.error('开始屏幕共享失败:', error)
     if (error.name !== 'NotAllowedError') {
@@ -563,9 +794,12 @@ const startScreenShare = async () => {
 }
 
 const stopScreenShare = async () => {
+  console.log('停止屏幕共享...')
+  
   if (screenStream.value) {
     screenStream.value.getTracks().forEach(track => track.stop())
     screenStream.value = null
+    console.log('已停止屏幕共享流')
   }
   
   if (cameraStream.value) {
@@ -586,23 +820,25 @@ const stopScreenShare = async () => {
   }
   
   isScreenSharing.value = false
-  console.log('停止屏幕共享')
+  console.log('屏幕共享已停止')
 }
 
 const findVideoSender = () => {
-  for (const userId in peerConnections.value) {
-    const pc = peerConnections.value[userId]
-    const senders = pc.getSenders()
-    const videoSender = senders.find(sender => 
-      sender.track && sender.track.kind === 'video'
-    )
-    if (videoSender) return videoSender
+  for (const userId in peerConnections) {
+    const pc = peerConnections[userId]
+    if (pc) {
+      const senders = pc.getSenders()
+      const videoSender = senders.find(sender => 
+        sender.track && sender.track.kind === 'video'
+      )
+      if (videoSender) return videoSender
+    }
   }
   return null
 }
 
 const leaveRoom = () => {
-  console.log('离开房间')
+  console.log('离开房间...')
   
   if (localStream.value) {
     localStream.value.getTracks().forEach(track => track.stop())
@@ -619,20 +855,38 @@ const leaveRoom = () => {
     screenStream.value = null
   }
   
-  for (const userId in peerConnections.value) {
+  for (const userId in peerConnections) {
     try {
-      peerConnections.value[userId].close()
+      if (peerConnections[userId]) {
+        peerConnections[userId].close()
+        console.log(`已关闭与 ${userId} 的连接`)
+      }
     } catch (e) {
-      console.error(`关闭 PeerConnection 失败:`, e)
+      console.error(`关闭与 ${userId} 的连接失败:`, e)
     }
   }
-  peerConnections.value = {}
-  remoteStreams.value = {}
-  remoteVideoRefs.value = {}
+  
+  Object.keys(peerConnections).forEach(key => delete peerConnections[key])
+  Object.keys(remoteStreams).forEach(key => delete remoteStreams[key])
+  Object.keys(remoteVideoRefs).forEach(key => {
+    try {
+      if (remoteVideoRefs[key]) {
+        remoteVideoRefs[key].srcObject = null
+      }
+    } catch (e) {
+      console.warn('清理视频元素失败:', e)
+    }
+    delete remoteVideoRefs[key]
+  })
+  
   remoteParticipants.value = []
   
   if (socket.value) {
-    socket.value.emit('leaveRoom')
+    try {
+      socket.value.emit('leaveRoom')
+    } catch (e) {
+      console.warn('发送 leaveRoom 事件失败:', e)
+    }
   }
   
   inRoom.value = false
@@ -647,14 +901,64 @@ const leaveRoom = () => {
   console.log('已离开房间')
 }
 
+watch(inRoom, async (newInRoom, oldInRoom) => {
+  console.log(`inRoom 状态变化: ${oldInRoom} -> ${newInRoom}`)
+  
+  if (newInRoom) {
+    console.log('进入房间，等待 DOM 挂载...')
+    
+    await nextTick()
+    await nextTick()
+    
+    console.log('DOM 已挂载，绑定本地流...')
+    await bindLocalStream()
+    
+    console.log('准备好接收远程流')
+  }
+})
+
+watch(
+  () => remoteParticipants.value,
+  async (newParticipants) => {
+    console.log('远程参与者列表变化:', newParticipants.map(p => p.userId))
+    
+    await nextTick()
+    
+    for (const participant of newParticipants) {
+      if (participant && participant.userId) {
+        console.log(`检查参与者 ${participant.userId} 的流绑定状态`)
+        bindRemoteStream(participant.userId)
+      }
+    }
+  },
+  { deep: true }
+)
+
+watch(
+  () => ({ ...remoteStreams }),
+  () => {
+    console.log('远程流变化，检查绑定状态')
+    for (const userId in remoteStreams) {
+      bindRemoteStream(userId)
+    }
+  },
+  { deep: true }
+)
+
 onMounted(() => {
+  console.log('组件已挂载，初始化 Socket.IO')
   initializeSocket()
 })
 
 onUnmounted(() => {
+  console.log('组件卸载，清理资源')
   leaveRoom()
   if (socket.value) {
-    socket.value.disconnect()
+    try {
+      socket.value.disconnect()
+    } catch (e) {
+      console.warn('断开 Socket.IO 失败:', e)
+    }
   }
 })
 </script>
