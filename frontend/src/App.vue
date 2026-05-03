@@ -91,7 +91,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onUnmounted } from 'vue'
+import { ref, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { io } from 'socket.io-client'
 
 const socket = ref(null)
@@ -118,17 +118,39 @@ const ICE_CONFIG = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' }
-  ]
+  ],
+  iceCandidatePoolSize: 10
 }
 
 const SIGNALING_SERVER = 'http://localhost:3001'
 
+const bindStreamToVideo = (userId, stream) => {
+  if (remoteVideoRefs.value[userId] && stream) {
+    console.log(`绑定媒体流到视频元素: ${userId}`)
+    remoteVideoRefs.value[userId].srcObject = stream
+    remoteVideoRefs.value[userId].play().catch(err => {
+      console.warn(`自动播放失败 ${userId}:`, err)
+    })
+  }
+}
+
 const setRemoteVideoRef = (el, userId) => {
   if (el) {
+    console.log(`设置视频元素引用: ${userId}`)
     remoteVideoRefs.value[userId] = el
+    
     if (remoteStreams.value[userId]) {
-      el.srcObject = remoteStreams.value[userId]
+      bindStreamToVideo(userId, remoteStreams.value[userId])
     }
+  } else {
+    delete remoteVideoRefs.value[userId]
+  }
+}
+
+const notifyReadyForCandidates = (targetId) => {
+  if (socket.value && socket.value.connected) {
+    console.log(`通知信令服务器已准备好接收来自 ${targetId} 的 ICE 候选者`)
+    socket.value.emit('readyForCandidates', { targetId })
   }
 }
 
@@ -172,11 +194,18 @@ const initializeSocket = () => {
 const getLocalStream = async () => {
   try {
     cameraStream.value = await navigator.mediaDevices.getUserMedia({
-      video: true,
-      audio: true
+      video: {
+        width: { ideal: 1280 },
+        height: { ideal: 720 }
+      },
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true
+      }
     })
     localStream.value = cameraStream.value
     
+    await nextTick()
     if (localVideoRef.value) {
       localVideoRef.value.srcObject = localStream.value
     }
@@ -238,8 +267,16 @@ const joinRoom = async () => {
 }
 
 const handleExistingParticipants = async (participants) => {
-  for (const userId of participants) {
-    if (userId !== localUserId.value) {
+  console.log('处理现有参与者:', participants)
+  
+  const otherParticipants = participants.filter(id => id !== localUserId.value)
+  
+  if (otherParticipants.length > 0) {
+    updateRemoteParticipants(participants)
+    
+    await nextTick()
+    
+    for (const userId of otherParticipants) {
       await createPeerConnection(userId, true)
     }
   }
@@ -248,15 +285,20 @@ const handleExistingParticipants = async (participants) => {
 const handleUserJoined = async (data) => {
   const { userId, participants } = data
   
-  if (userId !== localUserId.value) {
-    await createPeerConnection(userId, false)
-  }
+  console.log(`用户 ${userId} 加入，当前参与者:`, participants)
   
   updateRemoteParticipants(participants)
+  
+  if (userId !== localUserId.value) {
+    await nextTick()
+    await createPeerConnection(userId, false)
+  }
 }
 
 const handleUserLeft = (data) => {
   const { userId, participants } = data
+  
+  console.log(`用户 ${userId} 离开，当前参与者:`, participants)
   
   if (peerConnections.value[userId]) {
     peerConnections.value[userId].close()
@@ -275,55 +317,99 @@ const handleUserLeft = (data) => {
 }
 
 const updateRemoteParticipants = (participants) => {
-  remoteParticipants.value = participants
+  const filtered = participants
     .filter(id => id !== localUserId.value)
     .map(id => ({ userId: id }))
+  
+  console.log('更新远程参与者列表:', filtered.map(p => p.userId))
+  remoteParticipants.value = filtered
 }
 
 const createPeerConnection = async (targetUserId, isInitiator) => {
   if (peerConnections.value[targetUserId]) {
+    console.log(`PeerConnection 已存在: ${targetUserId}`)
     return peerConnections.value[targetUserId]
   }
+
+  console.log(`创建 PeerConnection: ${targetUserId}, isInitiator: ${isInitiator}`)
 
   const pc = new RTCPeerConnection(ICE_CONFIG)
   peerConnections.value[targetUserId] = pc
 
   if (localStream.value) {
     localStream.value.getTracks().forEach(track => {
+      console.log(`添加本地轨道到 PeerConnection: ${track.kind}`)
       pc.addTrack(track, localStream.value)
     })
   }
 
   pc.onicecandidate = (event) => {
     if (event.candidate) {
+      console.log(`生成 ICE 候选者 -> ${targetUserId}`)
       socket.value.emit('candidate', {
         targetId: targetUserId,
         candidate: event.candidate
       })
+    } else {
+      console.log(`ICE 候选者收集完成 -> ${targetUserId}`)
     }
   }
 
   pc.oniceconnectionstatechange = () => {
     console.log(`ICE 连接状态 (${targetUserId}):`, pc.iceConnectionState)
+    
+    if (pc.iceConnectionState === 'failed') {
+      console.log(`ICE 连接失败，尝试重启 ICE: ${targetUserId}`)
+      pc.restartIce()
+    }
+  }
+
+  pc.onicegatheringstatechange = () => {
+    console.log(`ICE 收集状态 (${targetUserId}):`, pc.iceGatheringState)
+  }
+
+  pc.onconnectionstatechange = () => {
+    console.log(`连接状态 (${targetUserId}):`, pc.connectionState)
   }
 
   pc.ontrack = (event) => {
-    const [stream] = event.streams
-    remoteStreams.value[targetUserId] = stream
+    console.log(`收到远程轨道 (${targetUserId}):`, event.track.kind)
+    console.log(`流数量: ${event.streams.length}`)
     
-    if (remoteVideoRefs.value[targetUserId]) {
-      remoteVideoRefs.value[targetUserId].srcObject = stream
+    if (event.streams.length > 0) {
+      const stream = event.streams[0]
+      remoteStreams.value[targetUserId] = stream
+      
+      console.log(`存储远程流: ${targetUserId}, 流ID: ${stream.id}`)
+      
+      bindStreamToVideo(targetUserId, stream)
     }
   }
 
   if (isInitiator) {
-    const offer = await pc.createOffer()
-    await pc.setLocalDescription(offer)
-    
-    socket.value.emit('offer', {
-      targetId: targetUserId,
-      offer: pc.localDescription
-    })
+    try {
+      console.log(`创建 Offer -> ${targetUserId}`)
+      
+      const offerOptions = {
+        offerToReceiveAudio: true,
+        offerToReceiveVideo: true
+      }
+      
+      const offer = await pc.createOffer(offerOptions)
+      await pc.setLocalDescription(offer)
+      
+      console.log(`设置本地描述成功 -> ${targetUserId}`)
+      
+      socket.value.emit('offer', {
+        targetId: targetUserId,
+        offer: pc.localDescription
+      })
+      
+      console.log(`发送 Offer -> ${targetUserId}`)
+    } catch (error) {
+      console.error(`创建 Offer 失败:`, error)
+      errorMessage.value = '创建连接失败: ' + error.message
+    }
   }
 
   return pc
@@ -332,37 +418,79 @@ const createPeerConnection = async (targetUserId, isInitiator) => {
 const handleOffer = async (data) => {
   const { fromId, offer } = data
   
+  console.log(`处理来自 ${fromId} 的 Offer`)
+  
   let pc = peerConnections.value[fromId]
   if (!pc) {
+    console.log(`为 ${fromId} 创建新的 PeerConnection`)
     pc = await createPeerConnection(fromId, false)
   }
 
-  await pc.setRemoteDescription(new RTCSessionDescription(offer))
-  
-  const answer = await pc.createAnswer()
-  await pc.setLocalDescription(answer)
-  
-  socket.value.emit('answer', {
-    targetId: fromId,
-    answer: pc.localDescription
-  })
+  try {
+    console.log(`设置远程描述 (Offer) -> ${fromId}`)
+    await pc.setRemoteDescription(new RTCSessionDescription(offer))
+    
+    notifyReadyForCandidates(fromId)
+    
+    console.log(`创建 Answer -> ${fromId}`)
+    const answer = await pc.createAnswer()
+    
+    await pc.setLocalDescription(answer)
+    
+    console.log(`设置本地描述 (Answer) -> ${fromId}`)
+    
+    socket.value.emit('answer', {
+      targetId: fromId,
+      answer: pc.localDescription
+    })
+    
+    console.log(`发送 Answer -> ${fromId}`)
+  } catch (error) {
+    console.error(`处理 Offer 失败:`, error)
+    errorMessage.value = '处理连接请求失败: ' + error.message
+  }
 }
 
 const handleAnswer = async (data) => {
   const { fromId, answer } = data
   
+  console.log(`处理来自 ${fromId} 的 Answer`)
+  
   const pc = peerConnections.value[fromId]
   if (pc) {
-    await pc.setRemoteDescription(new RTCSessionDescription(answer))
+    try {
+      await pc.setRemoteDescription(new RTCSessionDescription(answer))
+      console.log(`设置远程描述 (Answer) 成功 -> ${fromId}`)
+      
+      notifyReadyForCandidates(fromId)
+    } catch (error) {
+      console.error(`设置远程描述失败:`, error)
+      errorMessage.value = '建立连接失败: ' + error.message
+    }
+  } else {
+    console.warn(`收到 Answer 但没有对应的 PeerConnection: ${fromId}`)
   }
 }
 
 const handleCandidate = async (data) => {
   const { fromId, candidate } = data
   
+  console.log(`处理来自 ${fromId} 的 ICE 候选者`)
+  
   const pc = peerConnections.value[fromId]
   if (pc && candidate) {
-    await pc.addIceCandidate(new RTCIceCandidate(candidate))
+    try {
+      if (pc.remoteDescription) {
+        await pc.addIceCandidate(new RTCIceCandidate(candidate))
+        console.log(`添加 ICE 候选者成功 -> ${fromId}`)
+      } else {
+        console.warn(`远程描述未设置，无法添加 ICE 候选者 -> ${fromId}`)
+      }
+    } catch (error) {
+      console.error(`添加 ICE 候选者失败:`, error)
+    }
+  } else if (!pc) {
+    console.warn(`收到 ICE 候选者但没有对应的 PeerConnection: ${fromId}`)
   }
 }
 
@@ -373,6 +501,7 @@ const toggleVideo = () => {
       track.enabled = !track.enabled
     })
     videoEnabled.value = !videoEnabled.value
+    console.log(`视频 ${videoEnabled.value ? '开启' : '关闭'}`)
   }
 }
 
@@ -383,6 +512,7 @@ const toggleAudio = () => {
       track.enabled = !track.enabled
     })
     audioEnabled.value = !audioEnabled.value
+    console.log(`音频 ${audioEnabled.value ? '开启' : '关闭'}`)
   }
 }
 
@@ -397,16 +527,19 @@ const toggleScreenShare = async () => {
 const startScreenShare = async () => {
   try {
     screenStream.value = await navigator.mediaDevices.getDisplayMedia({
-      video: true,
+      video: {
+        cursor: "always"
+      },
       audio: false
     })
     
     const screenVideoTrack = screenStream.value.getVideoTracks()[0]
     
-    if (localStream.value && screenVideoTrack) {
+    if (screenVideoTrack) {
       const sender = findVideoSender()
       if (sender) {
         await sender.replaceTrack(screenVideoTrack)
+        console.log('替换视频轨道为屏幕共享')
       }
     }
     
@@ -415,6 +548,7 @@ const startScreenShare = async () => {
     }
     
     screenVideoTrack.onended = () => {
+      console.log('屏幕共享被用户终止')
       stopScreenShare()
     }
     
@@ -422,7 +556,9 @@ const startScreenShare = async () => {
     console.log('开始屏幕共享')
   } catch (error) {
     console.error('开始屏幕共享失败:', error)
-    errorMessage.value = '无法共享屏幕: ' + error.message
+    if (error.name !== 'NotAllowedError') {
+      errorMessage.value = '无法共享屏幕: ' + error.message
+    }
   }
 }
 
@@ -438,6 +574,7 @@ const stopScreenShare = async () => {
       const sender = findVideoSender()
       if (sender) {
         await sender.replaceTrack(cameraVideoTrack)
+        console.log('替换视频轨道为摄像头')
       }
     }
     
@@ -465,6 +602,8 @@ const findVideoSender = () => {
 }
 
 const leaveRoom = () => {
+  console.log('离开房间')
+  
   if (localStream.value) {
     localStream.value.getTracks().forEach(track => track.stop())
     localStream.value = null
@@ -481,7 +620,11 @@ const leaveRoom = () => {
   }
   
   for (const userId in peerConnections.value) {
-    peerConnections.value[userId].close()
+    try {
+      peerConnections.value[userId].close()
+    } catch (e) {
+      console.error(`关闭 PeerConnection 失败:`, e)
+    }
   }
   peerConnections.value = {}
   remoteStreams.value = {}
@@ -501,7 +644,7 @@ const leaveRoom = () => {
   audioEnabled.value = true
   isScreenSharing.value = false
   
-  console.log('离开房间')
+  console.log('已离开房间')
 }
 
 onMounted(() => {
@@ -697,6 +840,7 @@ onUnmounted(() => {
   height: 100%;
   object-fit: cover;
   min-height: 200px;
+  background: #000;
 }
 
 .video-label {
