@@ -20,8 +20,72 @@ const rooms = new Map();
 // 用户映射：socket.id -> { roomId, userId, role }
 const users = new Map();
 
+// 信令状态管理：用于解决 ICE 候选者时序问题
+// 结构: signalingState[roomId][fromUserId][toUserId] = { hasRemoteDescription: boolean, bufferedCandidates: [] }
+const signalingState = new Map();
+
 // 生成唯一ID
 const generateId = () => Math.random().toString(36).substring(2, 10);
+
+// 获取或创建信令状态
+const getSignalingState = (roomId, fromId, toId) => {
+  if (!signalingState.has(roomId)) {
+    signalingState.set(roomId, new Map());
+  }
+  const roomState = signalingState.get(roomId);
+  
+  if (!roomState.has(fromId)) {
+    roomState.set(fromId, new Map());
+  }
+  const fromState = roomState.get(fromId);
+  
+  if (!fromState.has(toId)) {
+    fromState.set(toId, {
+      hasRemoteDescription: false,
+      bufferedCandidates: []
+    });
+  }
+  
+  return fromState.get(toId);
+};
+
+// 清除用户的信令状态
+const clearUserSignalingState = (roomId, userId) => {
+  if (!signalingState.has(roomId)) return;
+  
+  const roomState = signalingState.get(roomId);
+  
+  // 清除作为发送者的状态
+  roomState.delete(userId);
+  
+  // 清除作为接收者的状态
+  for (const [fromId, fromState] of roomState) {
+    fromState.delete(userId);
+  }
+  
+  // 如果房间状态为空，删除房间
+  if (roomState.size === 0) {
+    signalingState.delete(roomId);
+  }
+};
+
+// 发送缓冲的 ICE 候选者
+const sendBufferedCandidates = (socket, roomId, fromId, toId, targetSocketId) => {
+  const state = getSignalingState(roomId, fromId, toId);
+  
+  if (state.bufferedCandidates.length > 0) {
+    console.log(`发送缓冲的 ${state.bufferedCandidates.length} 个 ICE 候选者: ${fromId} -> ${toId}`);
+    
+    state.bufferedCandidates.forEach(candidate => {
+      socket.to(targetSocketId).emit('candidate', {
+        fromId: fromId,
+        candidate: candidate
+      });
+    });
+    
+    state.bufferedCandidates = [];
+  }
+};
 
 io.on('connection', (socket) => {
   console.log(`用户连接: ${socket.id}`);
@@ -89,6 +153,11 @@ io.on('connection', (socket) => {
     const targetUser = room.participants.get(targetId);
     if (!targetUser) return;
     
+    // 重置发送者到接收者的信令状态
+    const state = getSignalingState(user.roomId, user.userId, targetId);
+    state.hasRemoteDescription = false;
+    state.bufferedCandidates = [];
+    
     // 发送给目标用户
     socket.to(targetUser.socketId).emit('offer', {
       fromId: user.userId,
@@ -111,10 +180,23 @@ io.on('connection', (socket) => {
     const targetUser = room.participants.get(targetId);
     if (!targetUser) return;
     
+    // 标记：应答的接收者（原始 Offer 的发送者）现在可以处理 ICE 候选者了
+    // 也就是说，targetId（Offer 的发送者）到 user.userId（Answer 的发送者）的方向
+    const state = getSignalingState(user.roomId, targetId, user.userId);
+    state.hasRemoteDescription = true;
+    
+    // 发送缓冲的 ICE 候选者（如果有）
+    sendBufferedCandidates(socket, user.roomId, targetId, user.userId, socket.id);
+    
+    // 发送 Answer 给目标用户（Offer 的发送者）
     socket.to(targetUser.socketId).emit('answer', {
       fromId: user.userId,
       answer
     });
+    
+    // 同时，Answer 的发送者也设置了远程描述（Offer），所以也可以处理来自 Offer 发送者的候选者
+    const reverseState = getSignalingState(user.roomId, user.userId, targetId);
+    reverseState.hasRemoteDescription = true;
     
     console.log(`用户 ${user.userId} 向 ${targetId} 发送 SDP 应答`);
   });
@@ -132,10 +214,45 @@ io.on('connection', (socket) => {
     const targetUser = room.participants.get(targetId);
     if (!targetUser) return;
     
-    socket.to(targetUser.socketId).emit('candidate', {
-      fromId: user.userId,
-      candidate
-    });
+    // 获取信令状态
+    const state = getSignalingState(user.roomId, user.userId, targetId);
+    
+    if (state.hasRemoteDescription) {
+      // 目标用户已经设置了远程描述，可以直接发送
+      socket.to(targetUser.socketId).emit('candidate', {
+        fromId: user.userId,
+        candidate
+      });
+      console.log(`直接转发 ICE 候选者: ${user.userId} -> ${targetId}`);
+    } else {
+      // 目标用户还没有设置远程描述，缓冲候选者
+      state.bufferedCandidates.push(candidate);
+      console.log(`缓冲 ICE 候选者: ${user.userId} -> ${targetId} (已缓冲 ${state.bufferedCandidates.length} 个)`);
+    }
+  });
+
+  // 新增：客户端确认已设置远程描述
+  // 这个消息可以在 setRemoteDescription 成功后发送，确保时序正确
+  socket.on('readyForCandidates', (data) => {
+    const { targetId } = data;
+    const user = users.get(socket.id);
+    
+    if (!user) return;
+    
+    const room = rooms.get(user.roomId);
+    if (!room) return;
+    
+    const targetUser = room.participants.get(targetId);
+    if (!targetUser) return;
+    
+    // 标记：user.userId 已经准备好接收来自 targetId 的候选者
+    const state = getSignalingState(user.roomId, targetId, user.userId);
+    state.hasRemoteDescription = true;
+    
+    // 发送缓冲的候选者
+    sendBufferedCandidates(socket, user.roomId, targetId, user.userId, socket.id);
+    
+    console.log(`用户 ${user.userId} 准备好接收来自 ${targetId} 的 ICE 候选者`);
   });
 
   // 离开房间
@@ -149,6 +266,9 @@ io.on('connection', (socket) => {
     if (room) {
       room.participants.delete(userId);
       socket.leave(roomId);
+      
+      // 清除信令状态
+      clearUserSignalingState(roomId, userId);
       
       // 通知房间内其他用户
       socket.to(roomId).emit('userLeft', { 
@@ -181,6 +301,9 @@ io.on('connection', (socket) => {
         room.participants.delete(userId);
         socket.leave(roomId);
         
+        // 清除信令状态
+        clearUserSignalingState(roomId, userId);
+        
         // 通知房间内其他用户
         socket.to(roomId).emit('userLeft', { 
           userId, 
@@ -204,4 +327,5 @@ io.on('connection', (socket) => {
 const PORT = process.env.PORT || 3001;
 server.listen(PORT, () => {
   console.log(`信令服务器运行在端口 ${PORT}`);
+  console.log(`ICE 候选者缓冲机制已启用`);
 });
